@@ -45,6 +45,8 @@
     "sim:regression": "node scripts/run-node22.js scripts/sim-regression.mjs",
     "sim:boss": "node scripts/run-node22.js scripts/validate-boss-sim.mjs",
     "sim:ledger": "node scripts/run-node22.js scripts/sim-validation-ledger.mjs",
+    "sim:calibration": "node scripts/sim-calibration-report.mjs",
+    "test:sim-calibration": "tsc -p tsconfig.json && node scripts/test-sim-calibration-ledger.mjs",
     "pack:dir": "npm run build && npm run build:native && node scripts/pack.js --dir",
     "pack:dir:dev": "npm run build && npm run build:native && node scripts/pack.js --dir --dev",
     "pack:zip": "npm run build && npm run build:native && node scripts/pack.js --target zip",

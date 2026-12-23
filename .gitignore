@@ -11,6 +11,7 @@ shots/
 exports/
 logs/
 debug/
+sim-calibration*.jsonl
 
 # OS / editor / local backups & private agent instructions
 .DS_Store

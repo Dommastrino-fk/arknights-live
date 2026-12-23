@@ -1,9 +1,11 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type { LiveEngine, SimSnapshot, ViewState } from '../engine/engine';
 import type { LogSink } from './logger';
+import { SimCalibrationLedger, type SimCalibrationModelInfo } from './sim-calibration-ledger';
 
 export interface SimPreferences {
   enabled: boolean;
@@ -492,6 +494,15 @@ function snapshotSig(s: SimSnapshot, seeds: number): string {
   });
 }
 
+function snapshotDigest(s: SimSnapshot): string {
+  return crypto.createHash('sha256').update(snapshotSig(s, 0)).digest('hex');
+}
+
+export interface SimCalibrationOptions {
+  file: string;
+  model: SimCalibrationModelInfo;
+}
+
 export interface SimServiceOptions {
   hostScript: string;
   spRoot: string;
@@ -507,10 +518,23 @@ export interface SimServiceOptions {
   now?: () => number;
   /** 同签名连续失败后的自动重试退避序列（毫秒）；超过序列长度后停止自动重试，仅允许手动重试/换阵/切回合恢复。 */
   errorRetryBackoffMs?: number[];
+  /** 只有实时监听用的 SimService 应传入，回放实例不得重复记账。 */
+  calibration?: SimCalibrationOptions;
   onChange: (state: SimViewState) => void;
 }
 
 type HostOptions = Pick<SimServiceOptions, 'hostScript' | 'spRoot' | 'nodeExecPath' | 'builtinRoot' | 'onFallback' | 'onLog'>;
+interface PendingCalibration {
+  round: number;
+  seat: number;
+  gameVersion: string | null;
+  modeId: string | null;
+  mapId: string | null;
+  snapshotDigest: string;
+  sig: string;
+  hasLoadouts: boolean;
+  frozenAt: string;
+}
 interface SimJob {
   id: number;
   priority: 'high' | 'low';
@@ -735,12 +759,18 @@ export class SimService {
   private viewFutureRound: number | null = null;
   private pendingBattleStart: SimSnapshot | null = null;
   private completedBattles = new Map<number, { kills: number; leaks: number; loss: number }>();
+  private readonly calibrationLedger: SimCalibrationLedger | null;
+  private calibrationMatchId: string | null = null;
+  private pendingCalibration: PendingCalibration | null = null;
 
   private lastEngine: LiveEngine | null = null;
   private state: SimViewState;
 
   constructor(private readonly opts: SimServiceOptions) {
     this.host = opts.sharedHost ?? new SimWorkerHostClient(opts);
+    this.calibrationLedger = opts.calibration
+      ? new SimCalibrationLedger(opts.calibration.file, opts.calibration.model)
+      : null;
     this.prefs = loadSimPreferences(opts.prefsFile);
     this.available = Boolean(opts.spRoot) && fs.existsSync(opts.hostScript) && fs.existsSync(path.join(opts.spRoot, 'server', 'data.js'));
     this.state = this.makeBaseState(this.available ? (this.prefs.enabled ? 'idle' : 'disabled') : 'unavailable');
@@ -862,7 +892,7 @@ export class SimService {
     this.clearFailureState();
     this.lastDoneSig = sig;
     this.acc = entry.acc;
-    this.emitReady(this.enrich(entry.result, view));
+    this.emitReady(this.enrich(entry.result, view), sig);
     return true;
   }
 
@@ -871,6 +901,8 @@ export class SimService {
     this.clearResults(opts?.preserveCache);
     this.deferAuto = false;
     this.completedBattles.clear();
+    this.pendingCalibration = null;
+    this.calibrationMatchId = null;
     if (!opts?.preserveView) {
       this.viewSeat = null;
       this.viewFutureRound = null;
@@ -885,10 +917,18 @@ export class SimService {
     }
   }
 
+  /** 由实时监听会话在 match-start 时绑定本局账本标识；每局唯一，只影响本地校准账本。 */
+  setCalibrationMatchId(matchId: string | null): void {
+    const clean = typeof matchId === 'string' ? matchId.trim() : '';
+    this.calibrationMatchId = clean || null;
+    this.pendingCalibration = null;
+  }
+
   /** 记录已结束回合的本机真实战绩，供回放快进或异步完结时回填对照。 */
   recordBattleResult(round: number, battle: { kills: number; leaks: number; loss: number } | null): void {
     if (round >= 1 && battle) {
       this.completedBattles.set(round, { kills: battle.kills, leaks: battle.leaks, loss: battle.loss });
+      this.recordCalibrationOutcome(round, battle);
     }
   }
 
@@ -919,7 +959,21 @@ export class SimService {
     // 定稿不跟随休整期自动观战，仍尊重 Studio 手动选中的座位。
     const target = this.resolveTarget(engine, view, false);
     if (target.effectiveRound < 1 || target.effectiveRound > 13) return;
-    this.pendingBattleStart = engine.buildSimSnapshot({ seat: target.seat, targetRound: target.targetRound });
+    const snap = engine.buildSimSnapshot({ seat: target.seat, targetRound: target.targetRound });
+    this.pendingBattleStart = snap;
+    this.pendingCalibration = snap && snap.isSelf && !snap.isFutureWave && this.calibrationLedger && this.calibrationMatchId
+      ? {
+          round: snap.round,
+          seat: snap.seat,
+          gameVersion: snap.gameVersion,
+          modeId: snap.modeId,
+          mapId: snap.mapId,
+          snapshotDigest: snapshotDigest(snap),
+          sig: snapshotSig(snap, this.prefs.seeds),
+          hasLoadouts: Boolean(snap.hasLoadouts),
+          frozenAt: new Date().toISOString(),
+        }
+      : null;
   }
 
   private resolveTarget(
@@ -988,10 +1042,12 @@ export class SimService {
   ): void {
     this.lastEngine = engine;
     this.lastListening = ctx.listening;
+    if (this.pendingCalibration && view.round !== this.pendingCalibration.round) this.pendingCalibration = null;
     const resumeAuto = this.deferAuto && !ctx.deferAuto;
     this.deferAuto = Boolean(ctx.deferAuto);
     if (view.round >= 1 && view.battle) {
       this.completedBattles.set(view.round, { kills: view.battle.kills, leaks: view.battle.leaks, loss: view.battle.loss });
+      this.recordCalibrationOutcome(view.round, view.battle);
     }
     if (!this.available || !this.prefs.enabled) return;
 
@@ -1320,7 +1376,7 @@ export class SimService {
     const enriched = this.enrich(finalResult, this.lastEngine?.current);
     // 跳转可复用预测；实绩只从当前播放位置重新关联，不能泄露未来结算。
     this.putCached(doneSig, { ...enriched, actualBattle: null }, this.acc);
-    this.emitReady(enriched);
+    this.emitReady(enriched, doneSig);
   }
 
   private enrich(result: SimResult, view?: ViewState): SimResult {
@@ -1330,7 +1386,81 @@ export class SimService {
     return { ...result, currentRound: view?.round || result.currentRound, actualBattle: actual ? { ...actual } : null };
   }
 
-  private emitReady(enriched: SimResult): void {
+  private recordCalibrationOutcome(
+    round: number,
+    battle: { kills: number; leaks: number; loss: number },
+  ): void {
+    if (!this.calibrationLedger || !this.calibrationMatchId || round < 1 || round > 13) return;
+    const seat = this.lastEngine?.seatUsed;
+    if (!seat) return;
+    this.calibrationLedger.recordOutcome({
+      matchId: this.calibrationMatchId,
+      round,
+      seat,
+      observedAt: new Date().toISOString(),
+      leaks: battle.leaks,
+      kills: battle.kills,
+      loss: battle.loss,
+    });
+  }
+
+  /**
+   * 只在 noteBattleStart 定稿的快照所对应的第一条结果到达时记一次。
+   * 摆位过程中的中间预测、未来回合、队友视角和手动追加都不会写进校准样本。
+   */
+  private recordCalibrationPrediction(result: SimResult, doneSig: string): void {
+    const pending = this.pendingCalibration;
+    const ledger = this.calibrationLedger;
+    const matchId = this.calibrationMatchId;
+    if (!pending || !ledger || !matchId) return;
+    if (doneSig !== pending.sig) return;
+    if (!result.isSelf || result.isFutureWave || result.round !== pending.round || result.seat !== pending.seat) return;
+    this.pendingCalibration = null;
+
+    const seeds = Math.trunc(Number(result.seeds));
+    if (!Number.isFinite(seeds) || seeds < 1) return;
+    const fromAcc = this.acc && this.acc.leaksList.length === seeds
+      ? this.acc.leaksList.filter((leaks) => leaks === 0).length
+      : null;
+    const clearCount = Math.max(0, Math.min(seeds, fromAcc
+      ?? Math.round(Number(result.clearProb) * seeds)));
+    ledger.recordPrediction({
+      matchId,
+      round: pending.round,
+      seat: pending.seat,
+      gameVersion: pending.gameVersion,
+      modeId: pending.modeId,
+      mapId: pending.mapId,
+      snapshotDigest: pending.snapshotDigest,
+      hasLoadouts: pending.hasLoadouts,
+      frozenAt: pending.frozenAt,
+      seeds,
+      clearCount,
+      meanLeaks: result.meanLeaks,
+      medianLeaks: result.medianLeaks,
+      minLeaks: result.minLeaks,
+      maxLeaks: result.maxLeaks,
+      diagnosisKind: result.diagnosis?.kind ?? null,
+      simErrors: result.errors,
+    });
+
+    // 推演可能晚于结算返回；此时 prediction 已先落盘，再把真实结果补成同一对。
+    const actual = this.completedBattles.get(pending.round) ?? result.actualBattle;
+    if (actual) {
+      ledger.recordOutcome({
+        matchId,
+        round: pending.round,
+        seat: pending.seat,
+        observedAt: new Date().toISOString(),
+        leaks: actual.leaks,
+        kills: actual.kills,
+        loss: actual.loss,
+      });
+    }
+  }
+
+  private emitReady(enriched: SimResult, doneSig: string): void {
+    this.recordCalibrationPrediction(enriched, doneSig);
     this.emitState({
       available: this.available,
       enabled: this.prefs.enabled,
@@ -1351,6 +1481,7 @@ export class SimService {
   private onChildError(id: number | undefined, error: string): void {
     if (id != null && id !== this.inflightId) return;
     const failedSig = this.inflightSig;
+    if (this.pendingCalibration?.sig === failedSig) this.pendingCalibration = null;
     const wasAppend = this.inflightAppend;
     this.inflightId = null;
     this.inflightSig = '';
